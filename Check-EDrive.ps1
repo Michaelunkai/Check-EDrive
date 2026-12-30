@@ -8,6 +8,9 @@
 # Windows refuses writes to the file tables, folders and space map of a mounted exFAT drive. If damage is found
 # there, the script says so, keeps the dirty flag, and names the command that repairs it offline.
 #
+# Other programs keep working: while another program uses the drive, the scan pauses half of the time, in slices of a
+# fifth of a second. With nobody else on the drive it runs at full speed. -Fast switches the pauses off.
+#
 # Nothing waits forever: a read that hangs is given up after 30 seconds and tried again at the end, and if the drive
 # itself stops answering for 5 minutes the scan ends with a message. If the scan process fails, for example because
 # Windows runs out of memory, the terminal continues the scan by itself, up to 5 times.
@@ -21,6 +24,7 @@ param(
     [ValidatePattern('^[A-Za-z]$')][string]$Drive = 'E',
     [switch]$Quick,
     [switch]$Resume,
+    [switch]$Fast,
     [ValidateRange(2, 64)][int]$Threads = 24,
     [string]$ReportDirectory,
     [switch]$Worker
@@ -133,7 +137,7 @@ if (-not $Worker) {
                 FilePath     = 'powershell.exe'
                 WindowStyle  = 'Hidden'
                 ArgumentList = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Worker -Drive $Drive -Threads $Threads -ReportDirectory `"$ReportDirectory`"" +
-                    $(if ($Quick) { ' -Quick' }) + $(if ($continue) { ' -Resume' })
+                    $(if ($Quick) { ' -Quick' }) + $(if ($Fast) { ' -Fast' }) + $(if ($continue) { ' -Resume' })
             }
             if (-not $elevated) { $start.Verb = 'RunAs' }
             try { Start-Process @start }
@@ -317,6 +321,12 @@ public static class Volume {
     }
     // Bytes a process has read so far. Shows whether chkdsk is still working.
     public static ulong ReadBy(IntPtr process) { var c = new ulong[6]; return Native.GetProcessIoCounters(process, c) ? c[3] + c[5] : 0; }
+    // Bytes read from and written to the drive by all programs together.
+    public static long Traffic(SafeFileHandle volume) {
+        var d = new byte[128]; int got;
+        return Native.DeviceIoControl(volume, 0x70020, IntPtr.Zero, 0, d, d.Length, out got, IntPtr.Zero) ? BitConverter.ToInt64(d, 0) + BitConverter.ToInt64(d, 8) : -1;
+    }
+    public static ulong FileReads(IntPtr process) { var c = new ulong[6]; return Native.GetProcessIoCounters(process, c) ? c[3] : 0; }
     // Keeps the computer awake for as long as the calling thread lives.
     public static void StayAwake() { Native.SetThreadExecutionState(0x80000001); }
 }
@@ -357,7 +367,11 @@ public sealed class Reader {
     // The first file in walk order that is not finished. A continued scan starts there.
     public string Position { get { lock (pending) { foreach (var p in pending) return p.Value; return null; } } }
     public void Stop() { stopping = true; }
-    public void Start(int threads) { folders.Push(drive + @":\"); StartSlot(true, false); for (int i = 0; i < threads; i++) StartSlot(false, i % 2 == 0); }
+    public void Start(int threads, bool share) {
+        folders.Push(drive + @":\"); StartSlot(true, false); for (int i = 0; i < threads; i++) StartSlot(false, i % 2 == 0);
+        if (!share) return;
+        var t = new Thread(delegate() { try { Share(); } catch (Exception) { } finally { pause = false; } }, 262144); t.IsBackground = true; t.Start();
+    }
 
     static double Since(long stamp) { return (Stopwatch.GetTimestamp() - stamp) / (double)Stopwatch.Frequency; }
     void Report(string kind, string path, string detail) { Events.Enqueue(new Event { Kind = kind, Path = path, Detail = detail }); }
@@ -378,6 +392,31 @@ public sealed class Reader {
         if (seconds > Slowest) Slowest = seconds;
         if (seconds >= 5 && !s.Abandoned) Report("stall", s.Path, seconds.ToString("N1"));
     }
+
+    // Sharing the drive. In every pause it is measured whether other programs use the drive.
+    volatile bool pause; long pauseStarted, sharedUntil;
+    public IntPtr Check;                                                         // chkdsk belongs to the scan and does not count
+    public bool Sharing { get { return Stopwatch.GetTimestamp() < Volatile.Read(ref sharedUntil); } }
+    void Share() {
+        using (var volume = Native.CreateFile(@"\\.\" + drive + ":", 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            if (volume.IsInvalid || Volume.Traffic(volume) < 0) return;
+            while (!stopping && !Finished) {
+                Thread.Sleep(Sharing ? 200 : 2000);
+                Volatile.Write(ref pauseStarted, Stopwatch.GetTimestamp()); pause = true;
+                while (Busy() && Since(pauseStarted) < 0.3) Thread.Sleep(2);     // reads that are under way finish
+                bool quiet = !Busy();                                            // if not, nothing can be learned this time
+                IntPtr check = Check; ulong own = check == IntPtr.Zero ? 0 : Volume.FileReads(check);
+                long before = Volume.Traffic(volume), mine = ReadBytes, from = Stopwatch.GetTimestamp();
+                Thread.Sleep(Sharing ? 200 : 60);
+                double seconds = Since(from);
+                long others = Volume.Traffic(volume) - before - (ReadBytes - mine) - (check == IntPtr.Zero ? 0 : (long)(Volume.FileReads(check) - own));
+                pause = false;
+                if (quiet && others / seconds > 5 << 20) Volatile.Write(ref sharedUntil, Stopwatch.GetTimestamp() + 10 * Stopwatch.Frequency);
+            }
+        }
+    }
+    bool Busy() { lock (slots) foreach (var s in slots) if (Volatile.Read(ref s.Started) != 0 && !s.Abandoned) return true; return false; }
+    void Gate(Slot s) { while (pause && !stopping && !s.Abandoned && Since(Volatile.Read(ref pauseStarted)) < 1) Thread.Sleep(5); }
 
     // Walking: folders and files in name order, so that a continued scan finds its place again.
     void Walk(Slot s) {
@@ -422,14 +461,14 @@ public sealed class Reader {
         walked = true;
     }
     int List(Slot s, string folder, List<string> names, Dictionary<string, Native.FindData> data) {
-        Native.FindData d; Begin(s, folder);
+        Native.FindData d; Gate(s); Begin(s, folder);
         IntPtr h = Native.FindFirstFileEx(@"\\?\" + folder + "*", 1, out d, 0, IntPtr.Zero, 2);
         int error = h == new IntPtr(-1) ? Marshal.GetLastWin32Error() : 0; End(s);
         if (error != 0) return error;
         try {
             while (!s.Abandoned) {
                 if (d.Name != "." && d.Name != "..") { names.Add(d.Name); data[d.Name] = d; }
-                Begin(s, folder); bool more = Native.FindNextFile(h, out d); error = more ? 0 : Marshal.GetLastWin32Error(); End(s);
+                Gate(s); Begin(s, folder); bool more = Native.FindNextFile(h, out d); error = more ? 0 : Marshal.GetLastWin32Error(); End(s);
                 if (!more) return error == 18 ? 0 : error;
             }
             return 0;
@@ -495,7 +534,7 @@ public sealed class Reader {
         else Report("unreadable", path, new Win32Exception(error).Message);
     }
     int Read(Slot s, Item item, IntPtr buffer) {
-        Begin(s, item.Path);
+        Gate(s); Begin(s, item.Path);
         var h = Native.CreateFile(@"\\?\" + item.Path, Native.Read, Native.ShareAll, IntPtr.Zero, 3, Native.NoBuffering, IntPtr.Zero);
         int error = h.IsInvalid ? Marshal.GetLastWin32Error() : 0; long size = 0;
         if (error == 0 && !Native.GetFileSizeEx(h, out size)) error = Marshal.GetLastWin32Error();
@@ -513,7 +552,7 @@ public sealed class Reader {
         }
     }
     int ReadAt(Slot s, Item item, SafeFileHandle h, IntPtr buffer, long at, int count) {
-        int read = 0; Begin(s, item.Path);
+        int read = 0; Gate(s); Begin(s, item.Path);
         bool ok = Native.SetFilePointerEx(h, at, IntPtr.Zero, 0) && Native.ReadFile(h, buffer, count, out read, IntPtr.Zero);
         int error = ok ? 0 : Marshal.GetLastWin32Error(); End(s);
         if (error == 38) return 0;                                               // end of file
@@ -572,7 +611,7 @@ public sealed class Reader {
 }
 '@
 [EDriveCheck.Volume]::StayAwake()
-[Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'   # other programs come first
+[Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
 
 function Start-Check {
     # chkdsk without a repair switch only reads. Its exit code is 0 when the file system is clean.
@@ -718,13 +757,14 @@ function Wait-Reader {
         $rate = ($work - $first[1]) / $span; $left = -1
         if (($counted -or -not $Quick) -and $rate -gt 0) { $left = [Math]::Min([double]359999, ($all - $work) / $rate) }
         if (-not $retrying -and -not $check -and $counted -and $left -ge 0 -and $left -lt 150) { Start-Check }
-        if ($check) { Step-Check }
+        if ($check) { Step-Check; $reader.Check = $(if ($null -eq $check.Code) { try { $check.Process.Handle } catch { [IntPtr]::Zero } } else { [IntPtr]::Zero }) }
         $percent = [Math]::Min([double]100, 100 * $work / [Math]::Max([double]1, $all)); $time = if ($left -ge 0) { [TimeSpan]::FromSeconds($left).ToString('hh\:mm\:ss') } else { '--:--:--' }
         $text = if ($retrying) { '  trying {0} skipped files again: {1} done' -f $again.Count, $files }
         elseif ($Quick -and -not $counted) { '  counting | {0:N0} of {1:N0} files so far | unreadable {2}' -f $files, $reader.TotalFiles, $unreadable }
         elseif ($Quick) { '  {0,5:N1}% | {1:N0} of {2:N0} files | left {3} | unreadable {4}' -f $percent, $files, $reader.TotalFiles, $time, $unreadable }
         else { '  {0,5:N1}% | {1:N0} of {2:N0} GB | {3:N0} MB/s | left {4} | {5:N0} files | unreadable {6}' -f $percent, ($bytes / 1GB), ($target / 1GB), $speed, $time, $files, $unreadable }
         if ($check -and $null -eq $check.Code) { $text += ' | chkdsk {0:N0}s' -f $check.Clock.Elapsed.TotalSeconds }
+        if ($reader.Sharing) { $text += ' | sharing the drive' }
         if ($reader.Waiting) { $text += ' | waiting: Windows is short of memory' }
         if ($reader.Silent -gt 0) { $text = '  the drive has not answered for {0:N0}s, waiting for it' -f ($reader.Silent + $reader.StuckSeconds) }
         Set-Status $text
@@ -740,14 +780,14 @@ function Wait-Reader {
 }
 $clock = [Diagnostics.Stopwatch]::StartNew(); $retrying = $false; $unchecked = 0
 $reader = New-Object EDriveCheck.Reader($Drive, [bool]$Quick, $resumeAt, $null)
-$reader.Start($Threads)
+$reader.Start($Threads, -not $Fast)
 Wait-Reader
 $total = $reader.DoneFiles - $reader.SkippedFiles; $bytes = $reader.ReadBytes; $slowest = $reader.Slowest
 if ($again.Count) {
     # Files that were locked or did not answer get a second chance.
     $retrying = $true
     $reader = New-Object EDriveCheck.Reader($Drive, [bool]$Quick, $null, $again.ToArray())
-    $reader.Start([Math]::Min($Threads, $again.Count))
+    $reader.Start([Math]::Min($Threads, $again.Count), -not $Fast)
     Wait-Reader
     $bytes += $reader.ReadBytes; $slowest = [Math]::Max($slowest, $reader.Slowest)
 }
@@ -814,7 +854,8 @@ elseif ($healthy) { Say "RESULT: no damage left$scope, but a flag is still set (
 elseif ($checkFailed -and $bootOk -and $backupOk -and $afterOk -and -not $unreadable) { $unfinished = $true; Say 'RESULT: NOT FINISHED. chkdsk could not check the drive. Run the script again.' }
 else {
     Say 'RESULT: DAMAGE LEFT that cannot be repaired while the drive is in use.'
-    if (-not ($clean -and $bootOk -and $backupOk -and $afterOk)) { Say "  Close the programs that use ${Drive}: and run this as administrator, it takes the drive offline for a moment: chkdsk ${Drive}: /f" }
+    if (-not ($clean -and $bootOk -and $backupOk -and $afterOk)) { Say "  Close the programs that use ${Drive}: and run this as administrator, it takes the drive offline for a moment: chkdsk ${Drive}: /f"
+        Say "  Until then, write as little as possible to ${Drive}:, because new files can overwrite existing ones." }
     if ($unreadable) { Say '  Lost file content cannot be recreated. Restore the UNREADABLE files from a backup or download them again.' }
 }
 Remove-Item -LiteralPath $positionFile -ErrorAction SilentlyContinue
