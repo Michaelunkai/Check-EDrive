@@ -1,6 +1,18 @@
 # Check-EDrive
 
-Scans a Windows drive for damage while it stays mounted and in use, and repairs what Windows allows on a mounted drive. Progress is live, from start to end, in the terminal it was started from.
+![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-blue) ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-blue) ![License](https://img.shields.io/badge/license-MIT-green)
+
+Scans a Windows drive for damage while it stays mounted and in use, and repairs exFAT drives. Progress is live, from start to end, in the terminal it was started from.
+
+## Install
+
+```powershell
+irm https://github.com/Michaelunkai/Check-EDrive/releases/latest/download/install.ps1 | iex
+```
+
+Or download the zip from [Releases](https://github.com/Michaelunkai/Check-EDrive/releases/latest). Nothing needs to be built. It needs Windows 10 or 11.
+
+## Run
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Check-EDrive.ps1
@@ -15,7 +27,13 @@ It asks for administrator rights if it needs them.
 3. Clears the dirty flag on exFAT, only if `chkdsk` is clean and no file was unreadable. The boot area is copied to a file first.
 4. Reads the disk again to verify.
 
-It never locks or dismounts the drive, and never changes, moves or deletes a file on it.
+The scan never locks or dismounts the drive, and never changes, moves or deletes a file on it.
+
+## Offline repair
+
+Windows refuses to repair damaged folders, file tables or the space map of a drive while it is mounted. If such damage is found, the script asks whether to repair it now. After a typed `YES` it runs `chkdsk /f` (or `/r` if there are bad sectors, which takes hours) and checks the drive again.
+
+**This takes the drive offline.** Programs that have files open on it are cut off and can lose unsaved data, and `chkdsk` can shorten or remove damaged files. `-Repair` gives this consent in advance, and also resets the "dirty" display of Windows without a restart. The drive Windows runs from is never repaired this way.
 
 ## Other programs keep working
 
@@ -29,13 +47,11 @@ While another program uses the drive, the scan pauses half of the time, in slice
 
 ## What it cannot do
 
-- **Damage in the file tables, folders or space map of an exFAT drive.** Windows refuses those writes while the drive is mounted. The script reports the damage, keeps the dirty flag, and names the offline command: `chkdsk E: /f`. Until that is done, write as little as possible to the drive, because new files can overwrite existing ones.
-- **The media failure flag.** Clearing it takes a scan of the whole disk surface: `chkdsk E: /r`, offline.
 - **Lost file content.** Unreadable files are listed. They have to come from a backup or a new download.
-- **Windows' own "dirty" display.** Windows reads the flag only when it mounts a drive. After the flag is cleared on the disk, `fsutil dirty query` still says "Dirty" until the next restart or reconnect.
+- **Windows' own "dirty" display.** Windows reads the flag only when it mounts a drive. After the flag is cleared on the disk, `fsutil dirty query` still says "Dirty" until the next restart or reconnect, or until `-Repair` is used.
 - **Files that change during the scan.** A file that is written or added after it was read is not checked again. Files locked by other programs are listed as not checked.
 - **A fixed speed.** Other programs that use the drive slow the scan down.
-- **Drives that are not exFAT.** They are scanned, not repaired.
+- **Drives that are not exFAT.** They are scanned, and get the offline repair only.
 
 ## Options
 
@@ -43,6 +59,7 @@ While another program uses the drive, the scan pauses half of the time, in slice
 |---|---|
 | `-Drive D` | Another drive (default `E`) |
 | `-Quick` | Read only the start and end of each file. Leaves the dirty flag alone |
+| `-Repair` | Repair offline without asking if it is needed. Cuts off programs that use the drive |
 | `-Resume` | Continue a stopped scan |
 | `-Fast` | Do not pause for other programs. Quicker, but it can bring them almost to a stop |
 | `-Threads 24` | Number of reading threads (2 to 64, default 24) |
@@ -51,3 +68,7 @@ While another program uses the drive, the scan pauses half of the time, in slice
 **S** stops the scan. Closing the terminal does not; run the script again to see the progress. The report is `E-check.log`.
 
 Exit code: `0` no damage left, `1` damage or the dirty flag left, `2` stopped or failed.
+
+## License
+
+[MIT](LICENSE)

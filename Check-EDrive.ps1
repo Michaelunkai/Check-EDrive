@@ -1,12 +1,13 @@
 # Scans a drive and repairs what Windows allows on a mounted drive, with live progress in this terminal.
-# The drive is never locked or dismounted, and no file is changed, moved or deleted.
+# The scan never locks or dismounts the drive, and changes, moves or deletes no file.
 #
 # Scan:   boot area check, then every file is read in full from the disk by several threads. A read-only chkdsk runs
 #         alongside towards the end, so it adds little time.
 # Repair: on exFAT, a damaged backup boot area and the dirty flag. The flag is cleared only after chkdsk is clean
 #         and no file was unreadable.
 # Windows refuses writes to the file tables, folders and space map of a mounted exFAT drive. If damage is found
-# there, the script says so, keeps the dirty flag, and names the command that repairs it offline.
+# there, the script offers to repair it offline with chkdsk, and checks the drive again after that. This is the only
+# step that dismounts the drive, and it only runs after a typed YES or with -Repair.
 #
 # Other programs keep working: while another program uses the drive, the scan pauses half of the time, in slices of a
 # fifth of a second. With nobody else on the drive it runs at full speed. -Fast switches the pauses off.
@@ -25,9 +26,11 @@ param(
     [switch]$Quick,
     [switch]$Resume,
     [switch]$Fast,
+    [switch]$Repair,
     [ValidateRange(2, 64)][int]$Threads = 24,
     [string]$ReportDirectory,
-    [switch]$Worker
+    [switch]$Worker,
+    [ValidateSet('', 'f', 'r')][string]$Offline = ''
 )
 $ErrorActionPreference = 'Stop'
 $Drive = $Drive.ToUpper()
@@ -35,7 +38,7 @@ if (-not $ReportDirectory) { $ReportDirectory = $PSScriptRoot }
 $ReportDirectory = (Resolve-Path -LiteralPath $ReportDirectory).ProviderPath.TrimEnd('\')
 if ($ReportDirectory -like "${Drive}:*") { Write-Host "Reports cannot be kept on the drive that is scanned. Use -ReportDirectory with a folder on another drive." -ForegroundColor Red; exit 2 }
 $base = Join-Path $ReportDirectory "$Drive-check"
-$logFile = "$base.log"; $statusFile = "$base.status"; $positionFile = "$base.position"; $stopFile = "$base.stop"; $lockFile = "$base.lock"
+$logFile = "$base.log"; $statusFile = "$base.status"; $positionFile = "$base.position"; $stopFile = "$base.stop"; $lockFile = "$base.lock"; $offerFile = "$base.offer"
 
 function Read-Shared([string]$Path, [long]$From = 0) {
     # Returns the bytes from an offset on, without blocking the process that writes the file.
@@ -122,27 +125,27 @@ if (-not $Worker) {
     if (-not (Test-Running) -and -not (Test-Path -LiteralPath "${Drive}:\")) { Write-Host "Drive ${Drive}: was not found." -ForegroundColor Red; exit 2 }
     $me = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     $elevated = $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    $clock = [Diagnostics.Stopwatch]::StartNew(); $from = 0
+    $clock = [Diagnostics.Stopwatch]::StartNew(); $from = 0; $repaired = $false
     for ($restart = 0; ; $restart++) {
         if (Test-Running) { if (-not $restart) { Write-Host "A scan of ${Drive}: is already running. Showing its progress. S stops it." -ForegroundColor Yellow } }
         else {
-            $continue = ($Resume -or $restart) -and (Test-Path -LiteralPath $positionFile) -and (Test-Path -LiteralPath $logFile)
+            $continue = -not $Offline -and ($Resume -or $restart) -and (Test-Path -LiteralPath $positionFile) -and (Test-Path -LiteralPath $logFile)
             if ($Resume -and -not $restart -and -not $continue) { Write-Host 'There is no stopped scan to continue. Starting a new one.' -ForegroundColor Yellow }
-            Remove-Item -LiteralPath $statusFile, $stopFile -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $statusFile, $stopFile, $offerFile -ErrorAction SilentlyContinue
             $from = 0
-            if ($continue) { $from = (Get-Item -LiteralPath $logFile).Length }
+            if ($continue -or $Offline) { $from = (Get-Item -LiteralPath $logFile).Length }
             elseif (Test-Path -LiteralPath $logFile) { Move-Item -LiteralPath $logFile -Destination "$base.previous.log" -Force }
             if (-not $restart) { Write-Host "Scanning ${Drive}: while it stays in use. S stops the scan. Closing this terminal does not." -ForegroundColor Cyan }
             $start = @{
                 FilePath     = 'powershell.exe'
                 WindowStyle  = 'Hidden'
                 ArgumentList = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Worker -Drive $Drive -Threads $Threads -ReportDirectory `"$ReportDirectory`"" +
-                    $(if ($Quick) { ' -Quick' }) + $(if ($Fast) { ' -Fast' }) + $(if ($continue) { ' -Resume' })
+                    $(if ($Quick) { ' -Quick' }) + $(if ($Fast) { ' -Fast' }) + $(if ($continue) { ' -Resume' }) + $(if ($Offline) { " -Offline $Offline" })
             }
             if (-not $elevated) { $start.Verb = 'RunAs' }
             try { Start-Process @start }
             catch {
-                if (-not $continue -and (Test-Path -LiteralPath "$base.previous.log")) { Move-Item -LiteralPath "$base.previous.log" -Destination $logFile -Force }
+                if (-not $continue -and -not $Offline -and (Test-Path -LiteralPath "$base.previous.log")) { Move-Item -LiteralPath "$base.previous.log" -Destination $logFile -Force }
                 Write-Host "Administrator rights are needed: $($_.Exception.Message)" -ForegroundColor Red
                 exit 2
             }
@@ -152,7 +155,22 @@ if (-not $Worker) {
             # The display must not end because of a passing problem, such as Windows running out of memory.
             try { $code = Show-Scan } catch { if ($errors -ge 100) { throw }; Start-Sleep -Seconds 2 }
         }
-        if ($code -ne 3) { exit $code }
+        $Offline = ''
+        if ($code -ne 3) {
+            if ($repaired -or -not (Test-Path -LiteralPath $offerFile)) { exit $code }
+            $mode, $reason = [IO.File]::ReadAllText($offerFile) -split ' '
+            Remove-Item -LiteralPath $offerFile
+            $agreed = [bool]$Repair
+            if (-not $agreed -and $reason -eq 'damage' -and -not [Console]::IsInputRedirected) {
+                Write-Host ''
+                Write-Host "The damage can be repaired now, but that takes ${Drive}: offline $(if ($mode -eq 'r') { 'for hours, because bad sectors are searched' } else { 'for some minutes' })." -ForegroundColor Yellow
+                Write-Host "Programs that have files open on ${Drive}: are cut off and can lose unsaved data. Damaged files can be shortened or removed by the repair." -ForegroundColor Yellow
+                $agreed = (Read-Host "Type YES to repair ${Drive}: now, anything else to leave it") -ceq 'YES'
+            }
+            if (-not $agreed) { exit $code }
+            $Offline = $mode; $repaired = $true
+            continue
+        }
         if ($restart -ge 5) { Write-Host 'Giving up after 5 restarts. Run again with -Resume to continue.' -ForegroundColor Red; exit 2 }
         Write-Host "Continuing by itself in 5 seconds (restart $($restart + 1) of 5)." -ForegroundColor Yellow
         Start-Sleep -Seconds 5
@@ -211,10 +229,10 @@ if ($Resume -and (Test-Path -LiteralPath $positionFile)) {
     foreach ($line in ($known -clike '  LATER *')) { $again.Add($line.Substring(8)) }
 }
 else { Remove-Item -LiteralPath $positionFile -ErrorAction SilentlyContinue }
-$log = New-Object IO.StreamWriter((New-Object IO.FileStream($logFile, $(if ($resumeAt) { [IO.FileMode]::Append } else { [IO.FileMode]::Create }), [IO.FileAccess]::Write, [IO.FileShare]'ReadWrite, Delete')), (New-Object Text.UTF8Encoding $false))
+$log = New-Object IO.StreamWriter((New-Object IO.FileStream($logFile, $(if ($resumeAt -or $Offline) { [IO.FileMode]::Append } else { [IO.FileMode]::Create }), [IO.FileAccess]::Write, [IO.FileShare]'ReadWrite, Delete')), (New-Object Text.UTF8Encoding $false))
 $log.AutoFlush = $true
 if ($resumeAt -and $log.BaseStream.Position -gt 0 -and (Read-Shared $logFile ($log.BaseStream.Position - 1))[0] -ne 10) { $log.WriteLine() }
-if ($resumeAt) { Say "Continued at $resumeAt, $(Get-Date -Format s)" } else { Say "Scan of ${Drive}: started $(Get-Date -Format s)" }
+if ($Offline) { Say "Offline repair, $(Get-Date -Format s)" } elseif ($resumeAt) { Say "Continued at $resumeAt, $(Get-Date -Format s)" } else { Say "Scan of ${Drive}: started $(Get-Date -Format s)" }
 
 Set-Status '  preparing'
 $env:LIB = ''   # a wrong path in LIB makes the compiler fail
@@ -717,7 +735,34 @@ if ($exfat) {
     }
 }
 
-Say "[2/4] Reading every file ($(if ($Quick) { 'start and end only' } else { 'all data' })) and checking the file system (read-only)"
+if ($Offline) {
+    Say "[2/4] Repairing ${Drive}: offline (chkdsk /$Offline)"
+    $changed = $true
+    $info = New-Object Diagnostics.ProcessStartInfo("$env:SystemRoot\System32\chkdsk.exe", "${Drive}: /$Offline /x")
+    $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardInput = $true
+    $fix = [Diagnostics.Process]::Start($info); $fixClock = [Diagnostics.Stopwatch]::StartNew(); $percent = ''
+    try { 1..20 | ForEach-Object { $fix.StandardInput.WriteLine('Y') }; $fix.StandardInput.Close() } catch { }   # keep what can be recovered
+    $next = $fix.StandardOutput.ReadLineAsync()
+    while ($true) {
+        # A repair that has begun is never interrupted, not even by S.
+        if ($next.Wait(200)) {
+            $line = $next.Result
+            if ($null -eq $line) { break }
+            if ($line -match '(\d+) percent complete') { $percent = " $($Matches[1])%"; $line = $line -replace '^.*percent completed?[. ]*' }
+            if ($line.Trim()) { Say "    $($line.Trim())" }
+            $next = $fix.StandardOutput.ReadLineAsync()
+        }
+        Set-Status ('  repairing offline: chkdsk{0}, {1:N0}s, do not switch off the computer' -f $percent, $fixClock.Elapsed.TotalSeconds)
+    }
+    $fix.WaitForExit()
+    Remove-Item -LiteralPath $stopFile -ErrorAction SilentlyContinue
+    Say "  chkdsk /$Offline ended with exit code $($fix.ExitCode)$(if ($fix.ExitCode -eq 1) { ': errors were found and fixed' })"
+    $area = [EDriveCheck.Volume]::Read("\\.\${Drive}:", 0, 24 * $sector)
+    if ($exfat) { $bootOk = Test-BootRegion $area 0 $sector; $backupOk = Test-BootRegion $area 12 $sector }
+    # The files that could not be read get another try.
+    foreach ($line in [Text.Encoding]::UTF8.GetString((Read-Shared $logFile)) -split "`r?`n") { if ($line -cmatch '^  UNREADABLE (.*[^\\]) : ' -and -not $again.Contains($Matches[1])) { $again.Add($Matches[1]) } }
+}
+else { Say "[2/4] Reading every file ($(if ($Quick) { 'start and end only' } else { 'all data' })) and checking the file system (read-only)" }
 function Receive-Events {
     $e = $null
     while ($reader.Events.TryDequeue([ref]$e)) {
@@ -780,9 +825,12 @@ function Wait-Reader {
 }
 $clock = [Diagnostics.Stopwatch]::StartNew(); $retrying = $false; $unchecked = 0
 $reader = New-Object EDriveCheck.Reader($Drive, [bool]$Quick, $resumeAt, $null)
-$reader.Start($Threads, -not $Fast)
-Wait-Reader
-$total = $reader.DoneFiles - $reader.SkippedFiles; $bytes = $reader.ReadBytes; $slowest = $reader.Slowest
+$total = 0; $bytes = 0L; $slowest = 0.0
+if (-not $Offline) {
+    $reader.Start($Threads, -not $Fast)
+    Wait-Reader
+    $total = $reader.DoneFiles - $reader.SkippedFiles; $bytes = $reader.ReadBytes; $slowest = $reader.Slowest
+}
 if ($again.Count) {
     # Files that were locked or did not answer get a second chance.
     $retrying = $true
@@ -792,7 +840,7 @@ if ($again.Count) {
     $bytes += $reader.ReadBytes; $slowest = [Math]::Max($slowest, $reader.Slowest)
 }
 $unchecked += $denied
-Say ('  Read {0:N0} files, {1:N1} GB in {2:hh\:mm\:ss}, {3:N0} MB/s. Slowest read {4:N1}s.' -f $total, ($bytes / 1GB), $clock.Elapsed, ($bytes / 1MB / $clock.Elapsed.TotalSeconds), $slowest)
+if (-not $Offline) { Say ('  Read {0:N0} files, {1:N1} GB in {2:hh\:mm\:ss}, {3:N0} MB/s. Slowest read {4:N1}s.' -f $total, ($bytes / 1GB), $clock.Elapsed, ($bytes / 1MB / $clock.Elapsed.TotalSeconds), $slowest) }
 Say "  Unreadable: $unreadable | not checked: $unchecked | stalls of 5s or more: $stalls"
 $clean = Test-FileSystem 'checking the file system'
 Show-Health 5000
@@ -838,10 +886,10 @@ if ($exfat) {
     $onDisk = [EDriveCheck.Volume]::Read($from[0], $from[1], $sector)[106]
     $dirty = [EDriveCheck.Volume]::IsDirty($Drive)
     Say "  Dirty flag on the disk: $(if ($onDisk -band 2) { 'set' } else { 'not set' }). Windows says dirty: $(if ($dirty) { 'yes' } else { 'no' })."
-    if ($onDisk -band 4) { Say "  NOTE: the media failure flag is set, so bad sectors were seen at some time. Only this clears it, and it takes the drive offline for hours: chkdsk ${Drive}: /r" }
+    if ($onDisk -band 4) { Say "  NOTE: the media failure flag is set, so bad sectors were seen at some time. It is cleared by the offline repair, which takes hours in this case." }
     if ($dirty -and -not ($onDisk -band 2)) {
         Say "  NOTE: Windows keeps showing ${Drive}: as dirty until the next restart or reconnect, because it reads the flag only"
-        Say '        when it mounts the drive. Until then a crash would not mark the drive for a check, so restart when it suits you.'
+        Say '        when it mounts the drive. Until then a crash would not mark the drive for a check, so restart when it suits you, or use -Repair.'
     }
     elseif (-not $dirty -and ($onDisk -band 2)) { Say '  NOTE: the flag is set only because the drive is being written to right now. Windows clears it by itself.' }
 }
@@ -853,11 +901,17 @@ if ($good) { Say "RESULT: no damage left$scope." }
 elseif ($healthy) { Say "RESULT: no damage left$scope, but a flag is still set (see NOTE)." }
 elseif ($checkFailed -and $bootOk -and $backupOk -and $afterOk -and -not $unreadable) { $unfinished = $true; Say 'RESULT: NOT FINISHED. chkdsk could not check the drive. Run the script again.' }
 else {
-    Say 'RESULT: DAMAGE LEFT that cannot be repaired while the drive is in use.'
-    if (-not ($clean -and $bootOk -and $backupOk -and $afterOk)) { Say "  Close the programs that use ${Drive}: and run this as administrator, it takes the drive offline for a moment: chkdsk ${Drive}: /f"
+    Say $(if ($Offline) { 'RESULT: DAMAGE LEFT after the offline repair.' } else { 'RESULT: DAMAGE LEFT that cannot be repaired while the drive is in use.' })
+    if (-not ($clean -and $bootOk -and $backupOk -and $afterOk)) { Say "  It needs the offline repair: answer YES to the question after the scan, or run the script with -Repair."
         Say "  Until then, write as little as possible to ${Drive}:, because new files can overwrite existing ones." }
     if ($unreadable) { Say '  Lost file content cannot be recreated. Restore the UNREADABLE files from a backup or download them again.' }
 }
 Remove-Item -LiteralPath $positionFile -ErrorAction SilentlyContinue
+if (-not $Offline -and "${Drive}:" -ne $env:SystemDrive) {
+    # Tells the terminal that an offline repair would help. /r also searches bad sectors.
+    $mode = if ($unreadable -or ($exfat -and ($onDisk -band 4))) { 'r' } else { 'f' }
+    if (-not $healthy -and -not $unfinished) { [IO.File]::WriteAllText($offerFile, "$mode damage") }
+    elseif ($exfat -and $dirty) { [IO.File]::WriteAllText($offerFile, 'f dirty') }
+}
 Complete-Scan $(if ($good) { 0 } elseif ($unfinished) { 2 } else { 1 })
 #endregion
